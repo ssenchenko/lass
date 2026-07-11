@@ -4,8 +4,9 @@ FROM ${FIREBASE_EMULATOR_BASE_IMAGE}
 WORKDIR /app
 
 # Install dependencies in the image for deterministic startup.
-COPY package.json package-lock.json ./
-RUN npm ci
+# corepack pins pnpm to the version in package.json's "packageManager" field.
+COPY package.json pnpm-lock.yaml ./
+RUN corepack enable && pnpm install --frozen-lockfile
 
 COPY . .
 

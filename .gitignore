@@ -2,6 +2,11 @@
 .DS_Store
 Thumbs.db
 
+# Claude — ignore per-user and transient state, but allow shared config
+# (e.g. .claude/settings.json, agents, commands) to be committed if added.
+.claude/settings.local.json
+.claude/worktrees/
+
 # Env
 .env
 .env.*

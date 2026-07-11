@@ -66,6 +66,10 @@ module.exports = async ({ github, context, core }) => {
     ? `[${urls[0]}](${urls[0]})`
     : urls.map((url) => `- [${url}](${url})`).join("\n");
 
+  // Export the primary preview URL so downstream steps (e.g. the e2e canary) can
+  // target the just-deployed channel without re-parsing the deploy output.
+  core.setOutput("preview_url", urls[0]);
+
   const commit = context.sha.substring(0, 7);
   const body = `
 🚀 Visit the preview URL for this PR (updated for commit ${commit}):

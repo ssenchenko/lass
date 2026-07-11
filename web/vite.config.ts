@@ -1,8 +1,8 @@
 import { paraglideVitePlugin } from "@inlang/paraglide-js";
-import devtoolsJson from "vite-plugin-devtools-json";
-import tailwindcss from "@tailwindcss/vite";
 import { sveltekit } from "@sveltejs/kit/vite";
+import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
+import devtoolsJson from "vite-plugin-devtools-json";
 
 export default defineConfig({
   server: {
@@ -26,6 +26,15 @@ export default defineConfig({
   ],
   test: {
     expect: { requireAssertions: true },
+    coverage: {
+      provider: "v8",
+      reporter: ["text", "html"],
+      include: ["src/**/*.{ts,js,svelte}"],
+      // Generated code, type-only, and test files are not meaningful coverage targets.
+      exclude: ["src/**/*.{test,spec}.{ts,js}", "src/**/paraglide/**", "src/app.d.ts"],
+      // No thresholds yet — this reports coverage but does not fail the build.
+      // Add a `thresholds` block here once there is real application logic to cover.
+    },
     projects: [
       {
         extends: "./vite.config.ts",

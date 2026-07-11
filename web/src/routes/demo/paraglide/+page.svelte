@@ -7,7 +7,7 @@
 <div>
   <button onclick={() => setLocale("en")}>en</button>
   <button onclick={() => setLocale("it")}>it</button>
-  <button onclick={() => setLocale("fr")}>fr</button>
+  <button onclick={() => setLocale("es")}>es</button>
 </div>
 <p>
   If you use VSCode, install the <a

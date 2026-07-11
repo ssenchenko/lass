@@ -14,12 +14,12 @@
     <div class="flex items-center">
       <a href={resolve("/")} class="text-xl font-bold">LASS</a>
       <div class="hidden md:flex items-center space-x-4 ml-8">
-        <a href={resolve("/train")} class="hover:text-gray-300">{m.menu_train()}</a>
-        <a href={resolve("/vocabulary")} class="hover:text-gray-300">{m.menu_vocabulary()}</a>
+        <a href="/train" class="hover:text-gray-300">{m.menu_train()}</a>
+        <a href="/vocabulary" class="hover:text-gray-300">{m.menu_vocabulary()}</a>
       </div>
     </div>
     <div class="hidden md:flex items-center space-x-4">
-      <a href={resolve("/login")} class="hover:text-gray-300">{m.menu_login()}</a>
+      <a href="/login" class="hover:text-gray-300">{m.menu_login()}</a>
     </div>
     <div class="md:hidden">
       <button on:click={toggleMenu} class="text-white focus:outline-none" aria-label="Menu">
@@ -44,17 +44,17 @@
     <div class="md:hidden">
       <div class="px-2 pt-2 pb-3 space-y-1 sm:px-3">
         <a
-          href={resolve("/train")}
+          href="/train"
           class="block px-3 py-2 rounded-md text-base font-medium text-white hover:bg-gray-700"
           >{m.menu_train()}</a
         >
         <a
-          href={resolve("/vocabulary")}
+          href="/vocabulary"
           class="block px-3 py-2 rounded-md text-base font-medium text-white hover:bg-gray-700"
           >{m.menu_vocabulary()}</a
         >
         <a
-          href={resolve("/login")}
+          href="/login"
           class="block px-3 py-2 rounded-md text-base font-medium text-white hover:bg-gray-700"
           >{m.menu_login()}</a
         >

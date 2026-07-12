@@ -214,3 +214,26 @@ jobs:
         env:
           E2E_BASE_URL: ${{ steps.preview.outputs.preview_url }}
         run: pnpm run test:e2e
+
+  # Aggregate gate — the SINGLE required status check for this workflow. It always
+  # runs, so branch protection never gets stuck "waiting": when web/ is unchanged the
+  # upstream jobs skip and this passes; on web changes it fails iff any of them failed.
+  # (A skipped MATRIX job reports an un-expanded name, so the individual `quality (*)`
+  # checks can't be required directly — require `web-ci` instead.)
+  web-ci:
+    name: web-ci
+    needs: [changes, quality, integration]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify web checks passed or were skipped
+        working-directory: ${{ github.workspace }}
+        run: |
+          echo "changes=${{ needs.changes.result }} quality=${{ needs.quality.result }} integration=${{ needs.integration.result }}"
+          for r in "${{ needs.changes.result }}" "${{ needs.quality.result }}" "${{ needs.integration.result }}"; do
+            if [ "$r" = "failure" ] || [ "$r" = "cancelled" ]; then
+              echo "A web check failed."; exit 1
+            fi
+          done
+          echo "OK (passed or skipped)."

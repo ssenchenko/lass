@@ -60,3 +60,20 @@ blocking condition clears.
 - **Why:** A canary against real Firebase must stay cheap and side-effect-free;
   uncleaned test data and ad-hoc credentials would accumulate cost and risk.
 - **Status:** pending
+
+## Pending — Split the CI service account (deploy-only vs tofu-only)
+
+- **What:** One SA (`github-actions-sa`) is shared by both CI workflows — the web
+  deploy (`firebase-hosting-preview.yml`) and OpenTofu (`terraform.yml`) — so it holds
+  the **union** of their permissions (deploy roles like `firebasehosting.admin` /
+  `run.admin` AND the `tofuExecutor` custom role / state-bucket access). Split into two
+  SAs, each scoped to one job: `github-deploy-sa` (deploy roles) and `github-tofu-sa`
+  (`tofuExecutor` + state access). Define both in `bootstrap/identity.tf`, give each its
+  own WIF `workloadIdentityUser` binding, add a second `SERVICE_ACCOUNT_*` repo secret,
+  and point each workflow at its SA.
+- **When:** When there's a team or untrusted contributors (the payoff scales with
+  exposure). Low priority for a solo POC with trusted PRs.
+- **Why:** Least privilege / blast-radius containment — a compromised deploy run
+  couldn't rewrite IAM, secrets, or infra; a compromised tofu run couldn't deploy
+  arbitrary Cloud Run services. Also a cleaner audit trail.
+- **Status:** pending

@@ -40,8 +40,6 @@ jobs:
           filters: |
             web:
               - 'web/**'
-              - '!web/README.md'
-              - '!web/AGENTS.md'
               - '.github/workflows/firebase-hosting-preview.yml'
 
   # Independent static checks + unit tests + build, in parallel. fail-fast: false so

@@ -1,22 +1,15 @@
 name: Web CI + Firebase Preview
 
 on:
+  # No paths filter: the workflow always triggers so its required checks can report.
+  # Jobs are gated on the `changes` job below, so they SKIP (reporting a passing
+  # "skipped" status) when web/ is untouched — e.g. on terraform-only PRs.
   pull_request:
     branches:
       - main
-    paths:
-      - 'web/**'
-      - '.github/workflows/firebase-hosting-preview.yml'
-      - '!web/README.md'
-      - '!web/AGENTS.md'
   push:
     branches:
       - main
-    paths:
-      - 'web/**'
-      - '.github/workflows/firebase-hosting-preview.yml'
-      - '!web/README.md'
-      - '!web/AGENTS.md'
 
 # Cancel superseded runs on a PR; let push-to-main runs finish (post-merge safety net).
 concurrency:
@@ -31,10 +24,32 @@ defaults:
     working-directory: ./web
 
 jobs:
+  # Detects whether this run touches the web app. Everything below is gated on it, so
+  # non-web changes skip the web pipeline while still reporting the required checks.
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      web: ${{ steps.filter.outputs.web }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            web:
+              - 'web/**'
+              - '!web/README.md'
+              - '!web/AGENTS.md'
+              - '.github/workflows/firebase-hosting-preview.yml'
+
   # Independent static checks + unit tests + build, in parallel. fail-fast: false so
   # every failure surfaces in one run rather than one-at-a-time.
   quality:
     name: quality (${{ matrix.name }})
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -68,9 +83,10 @@ jobs:
   # so it runs on PRs and on pushes to main.
   integration:
     name: integration (emulators)
+    needs: [changes, quality]
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: quality
     steps:
       - uses: actions/checkout@v4
       - name: Install pnpm
@@ -108,6 +124,8 @@ jobs:
   # cannot be read in a job-level `if`, so we compute a boolean output here once.
   gate:
     name: deploy gate
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -131,8 +149,8 @@ jobs:
     name: deploy preview + e2e canary
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [quality, integration, gate]
-    if: needs.gate.outputs.deploy == 'true'
+    needs: [changes, quality, integration, gate]
+    if: needs.changes.outputs.web == 'true' && needs.gate.outputs.deploy == 'true'
     permissions:
       contents: read
       id-token: write

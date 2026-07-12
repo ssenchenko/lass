@@ -1,15 +1,18 @@
 **/.terraform/*
-*.tfvars
-*.tfoverride
 .envrc
 .terraformrc
 terraform.rc
 
-# Terraform state files
+# tfvars may hold secrets — ignore by default, but the per-env config files under
+# envs/ contain no secrets (values are managed out of band) and ARE committed.
+*.tfvars
+*.tfoverride
+!envs/*.tfvars
+
+# Terraform/OpenTofu state files (remote backend; never commit)
 *.tfstate
 *.tfstate.*
-.terraform.lock.hcl
 .env
 
-# Terraform plan output
+# Terraform/OpenTofu plan output
 *tfplan*

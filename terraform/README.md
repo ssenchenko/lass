@@ -1,53 +1,87 @@
-# Terraform Bootstrap Instructions
+# Infrastructure (OpenTofu)
 
-This document outlines the one-time setup steps required to configure the service account that runs the Terraform workflows for this project.
+Infrastructure for LASS, managed with **OpenTofu**, split into two stacks:
 
-## Prerequisites
+| Stack        | Who runs it            | When                     | Contents |
+| ------------ | ---------------------- | ------------------------ | -------- |
+| `bootstrap/` | A human with admin     | Once per project/env     | APIs, Firebase project, CI service account + Workload Identity, custom `tofuExecutor` role, Developer Connect connection |
+| `platform/`  | CI (`github-actions-sa`) | Every push to `main`     | Hosting site, App Hosting backend + traffic, repo link, Artifact Registry, secret containers + accessor IAM |
 
-1.  You have the `gcloud` CLI installed and authenticated.
-2.  You have a Google Cloud project created.
-3.  You have a Cloud Storage bucket created to be used as the Terraform backend.
+`bootstrap` exists to break the chicken-and-egg problem: CI authenticates *as* the
+service account and Workload Identity pool that `bootstrap` creates, so CI cannot
+create them itself. `platform` reads `bootstrap`'s outputs via `terraform_remote_state`.
 
-## Step 1: Set Environment Variables
+```
+terraform/
+  bootstrap/   platform/
+  envs/
+    dev.tfvars                    # common vars (both stacks)
+    dev.platform.tfvars           # platform-only vars
+    dev.bootstrap.gcs.tfbackend   # backend: bucket + prefix bootstrap/dev
+    dev.platform.gcs.tfbackend    # backend: bucket + prefix platform/dev
+```
 
-Replace the placeholder values with your actual project details.
+## Prerequisites (once per project)
+
+1. `gcloud` installed; `gcloud auth application-default login` for local runs.
+2. A GCS bucket for state (referenced by `envs/*.gcs.tfbackend` and `state_bucket`):
+   ```bash
+   gcloud storage buckets create gs://learning-assistant-poc-tfstate \
+     --project=learning-assistant-poc --location=us-central1 --uniform-bucket-level-access
+   gcloud storage buckets update gs://learning-assistant-poc-tfstate --versioning
+   ```
+
+## Bootstrap a new environment (manual, once)
+
+From `terraform/bootstrap/` (example: `dev`):
 
 ```bash
-export GCP_PROJECT_ID="your-gcp-project-id"
-export TERRAFORM_SERVICE_ACCOUNT_EMAIL="github-actions-sa@${GCP_PROJECT_ID}.iam.gserviceaccount.com"
-export TERRAFORM_BACKEND_BUCKET="your-terraform-backend-bucket-name"
+tofu init  -backend-config=../envs/dev.bootstrap.gcs.tfbackend
+tofu apply -var-file=../envs/dev.tfvars
 ```
 
-## Step 2: Create the Custom Role
-
-This command creates a custom IAM role with the minimum necessary permissions for the Terraform service account to do its job.
+Then **authorize the Developer Connect GitHub App** (one-time, manual):
 
 ```bash
-gcloud iam roles create terraformExecutor --project=${GCP_PROJECT_ID} --file=role-definition.yaml
+tofu output -json next_steps   # open the action_uri and authorize the app
 ```
 
-## Step 3: Grant Permissions to the Service Account
-
-These commands grant the newly created custom role and other necessary roles to the Terraform service account.
+Wire the CI secrets in GitHub (repo Settings → Secrets and variables → Actions) from
+the bootstrap outputs:
 
 ```bash
-# Grant the custom Terraform Executor role
-gcloud projects add-iam-policy-binding ${GCP_PROJECT_ID} \
-    --member="serviceAccount:${TERRAFORM_SERVICE_ACCOUNT_EMAIL}" \
-    --role="projects/${GCP_PROJECT_ID}/roles/terraformExecutor"
-
-# Grant the Storage Object Admin role for the Terraform backend bucket
-gcloud storage buckets add-iam-policy-binding gs://${TERRAFORM_BACKEND_BUCKET} \
-    --member="serviceAccount:${TERRAFORM_SERVICE_ACCOUNT_EMAIL}" \
-    --role="roles/storage.objectAdmin"
+tofu output workload_identity_provider          # → secret WORKLOAD_IDENTITY_PROVIDER
+tofu output github_actions_service_account_email # → secret SERVICE_ACCOUNT
 ```
 
-## Step 4: Apply Terraform
+## Platform stack
 
-After completing the above steps, you can now run `terraform apply` to create and manage the rest of the infrastructure.
+CI applies it automatically (plan on PR, apply on push to `main`, gated by the `dev`
+GitHub Environment). To run it locally from `terraform/platform/`:
 
 ```bash
-terraform apply
+tofu init  -backend-config=../envs/dev.platform.gcs.tfbackend
+tofu plan  -var-file=../envs/dev.tfvars -var-file=../envs/dev.platform.tfvars
+tofu apply -var-file=../envs/dev.tfvars -var-file=../envs/dev.platform.tfvars
 ```
 
+## Secret values (out of state, by design)
+
+OpenTofu manages the secret **containers** (`GOOGLE_API_KEY`, `GOOGLE_CSE_ID`) but not
+their **values**, so no secret ever lands in state. Add versions out of band:
+
+```bash
+printf %s "$GOOGLE_API_KEY_VALUE" | \
+  gcloud secrets versions add GOOGLE_API_KEY --project=learning-assistant-poc --data-file=-
+printf %s "$GOOGLE_CSE_ID_VALUE" | \
+  gcloud secrets versions add GOOGLE_CSE_ID  --project=learning-assistant-poc --data-file=-
 ```
+
+> The app does not yet consume these secrets (`web/apphosting.yaml` has no `env`/`secret`
+> wiring). Add that when they're actually used.
+
+## Add another environment (e.g. `prod`)
+
+1. Copy the four `envs/dev.*` files to `envs/prod.*` and edit project/bucket/prefixes.
+2. `tofu apply` the `bootstrap` stack for `prod`, authorize the GitHub App, set its secrets.
+3. Point a `platform` apply (or a new CI env/matrix entry) at the `prod` files.

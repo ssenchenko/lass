@@ -1,81 +1,143 @@
-name: Terraform CI/CD
+name: OpenTofu (platform)
+
+# CI manages the `platform` stack only. The `bootstrap` stack is applied manually,
+# once per environment, by an admin (see terraform/README.md).
 
 on:
   pull_request:
     branches:
       - main
     paths:
-      - 'terraform/**'
-      - '!terraform/AGENTS.md'
-      - '!terraform/README.md'
-      - '!terraform/bootstrap.sh'
-      - '!terraform/.env.example'
-      - '!terraform/role-definition.yaml'
+      - 'terraform/platform/**'
+      - 'terraform/envs/**'
+      - '.github/workflows/terraform.yml'
   push:
     branches:
       - main
     paths:
-      - 'terraform/**'
-      - '!terraform/README.md'
-      - '!terraform/bootstrap.sh'
-      - '!terraform/.env.example'
-      - '!terraform/role-definition.yaml'
+      - 'terraform/platform/**'
+      - 'terraform/envs/**'
+      - '.github/workflows/terraform.yml'
+
+# Never cancel an in-flight apply; serialize runs per ref.
+concurrency:
+  group: tofu-platform-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
-  id-token: write # required for auth step
-  pull-requests: write # Required for commenting plan on PRs
+  id-token: write # Workload Identity Federation
+  pull-requests: write # plan comment
+
+env:
+  TOFU_VERSION: "1.12.3"
+
+defaults:
+  run:
+    working-directory: ./terraform/platform
 
 jobs:
-  terraform:
-    name: Terraform
+  plan:
+    name: plan (dev)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: ./terraform
-
+    timeout-minutes: 20
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v1
+        uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.SERVICE_ACCOUNT }}
 
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v2
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v1
         with:
-          terraform_version: "1.7"
+          tofu_version: ${{ env.TOFU_VERSION }}
+          tofu_wrapper: false
 
-      - name: Terraform Format
-        id: fmt
-        run: terraform fmt -check
-        # This step fails the job if the formatting check fails
+      - name: Format check (all stacks)
+        working-directory: ./terraform
+        run: tofu fmt -check -recursive
 
-      - name: Terraform Init
-        run: terraform init -input=false
+      - name: Init
+        run: tofu init -input=false -backend-config=../envs/dev.platform.gcs.tfbackend
 
-      - name: Terraform Validate
-        run: terraform validate
+      - name: Validate
+        run: tofu validate
 
-      - name: Terraform Plan (Pull Request)
-        if: github.event_name == 'pull_request'
-        run: terraform plan -input=false
-        env:
-          TF_VAR_gcp_project_id: ${{ secrets.GCP_PROJECT_ID }}
-          TF_VAR_google_api_key_value: ${{ secrets.GOOGLE_API_KEY_VALUE }}
-          TF_VAR_google_cse_id_value: ${{ secrets.GOOGLE_CSE_ID_VALUE }}
-          TF_VAR_github_repository: ${{ github.repository }}
-
-      - name: Terraform Plan & Apply (Push)
-        if: github.event_name == 'push'
+      - name: Plan
+        id: plan
         run: |
-          terraform plan -out=tfplan.binary -input=false
-          terraform apply -auto-approve -input=false tfplan.binary
-        env:
-          TF_VAR_gcp_project_id: ${{ secrets.GCP_PROJECT_ID }}
-          TF_VAR_google_api_key_value: ${{ secrets.GOOGLE_API_KEY_VALUE }}
-          TF_VAR_google_cse_id_value: ${{ secrets.GOOGLE_CSE_ID_VALUE }}
-          TF_VAR_github_repository: ${{ github.repository }}
+          tofu plan -input=false -lock-timeout=120s \
+            -var-file=../envs/dev.tfvars \
+            -var-file=../envs/dev.platform.tfvars \
+            -out=tfplan.binary
+          tofu show -no-color tfplan.binary > plan.txt
+
+      - name: Upload plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan
+          path: |
+            terraform/platform/tfplan.binary
+            terraform/platform/plan.txt
+          retention-days: 5
+
+      - name: Comment plan on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let plan = fs.readFileSync('terraform/platform/plan.txt', 'utf8');
+            const max = 60000;
+            if (plan.length > max) plan = plan.slice(0, max) + '\n... (truncated, see the plan artifact)';
+            const body = `#### OpenTofu plan — \`platform\` (dev)\n\n<details><summary>Show plan</summary>\n\n\`\`\`\n${plan}\n\`\`\`\n\n</details>`;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number,
+            });
+            const marker = 'OpenTofu plan — `platform` (dev)';
+            const existing = comments.find(c => c.user.type === 'Bot' && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner: context.repo.owner, repo: context.repo.repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, body });
+            }
+
+  apply:
+    name: apply (dev)
+    needs: plan
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Gate the apply on the `dev` GitHub Environment (configure a required reviewer
+    # in repo Settings → Environments → dev → Required reviewers).
+    environment: dev
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.SERVICE_ACCOUNT }}
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+          tofu_wrapper: false
+
+      - name: Init
+        run: tofu init -input=false -backend-config=../envs/dev.platform.gcs.tfbackend
+
+      - name: Download plan
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan
+          path: terraform/platform
+
+      # Applies the exact plan produced above; fails if state drifted since.
+      - name: Apply
+        run: tofu apply -input=false -lock-timeout=120s tfplan.binary

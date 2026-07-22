@@ -18,3 +18,7 @@ Thumbs.db
 # it can be created dynamically in CI/CD
 .firebaserc
 firebase-debug.log
+
+
+# temporary docs
+reviews/

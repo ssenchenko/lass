@@ -103,7 +103,7 @@ edit meanings, manage connections. Built with SvelteKit and served SSR by
 |--------------|----------------|-------------------|
 | **Routes and components (browser)** | Render lists, forms, the find-or-link picker; call the BFF, never the API directly | BFF |
 | **Firebase Auth client (browser)** | Run passwordless email-link sign-in, obtain the ID token, hand it to the BFF to establish the session | Firebase Authentication, BFF |
-| **BFF (SvelteKit server)** | Hold the web session server-side (browser gets an HttpOnly cookie), attach a bearer ID token, and proxy calls to the Vocabulary API | Vocabulary API |
+| **BFF (SvelteKit server)** | Establish and verify the web session (browser gets an HttpOnly, KMS-signed cookie — no server-side store), attach a bearer ID token, and proxy calls to the Vocabulary API | Vocabulary API |
 
 **Rule (from `vocabulary-requirements.md` §6.1):** the web client holds **no vocabulary
 business rules**. The BFF may proxy, orchestrate for SSR, and manage the session, but it MUST
@@ -593,17 +593,19 @@ owning entity's reference is exactly the operation §4.4 already performs — th
 **Decision:** The **API is always called with a bearer Firebase ID token** (1-hour, verified
 per request with the Admin SDK) — stateless, and identical for every client. The **web app
 uses a Backend-for-Frontend**: the browser holds an **HttpOnly session cookie** (no Firebase
-token in browser JS), and the SvelteKit server holds the session server-side and attaches a
-bearer ID token when it proxies to the API. Future mobile/desktop clients call the API
+token in browser JS), and the SvelteKit server manages the session (**stateless — a KMS-signed
+cookie, no server-side store**) and attaches a bearer ID token when it proxies to the API. Future mobile/desktop clients call the API
 directly with a bearer token. The BFF forwards a **real Firebase ID token**, so the API's
 trust model does not branch by client.
 
 **Rationale:**
 - A bearer ID token is the universal, client-agnostic credential (§6.1) — mobile and desktop
   present the same thing, and the API stays stateless with no session store.
-- The BFF keeps the long-lived refresh credential **off the browser** (HttpOnly cookie),
-  removing the XSS-exfiltration risk of storing a refresh token in browser storage, and lets
-  the web app server-render authenticated pages.
+- The BFF keeps the long-lived refresh credential **out of browser JavaScript's reach** — the
+  HttpOnly cookie is unreadable by page scripts, and the refresh token it carries is
+  **KMS-encrypted** (unusable without the BFF's KMS decrypt permission), removing the
+  XSS-exfiltration risk of a refresh token in browser storage; the BFF can also server-render
+  authenticated pages.
 - Forwarding an ID token (rather than having the API trust the BFF's asserted identity) keeps
   a single uniform verification path for all clients.
 
@@ -612,16 +614,21 @@ trust model does not branch by client.
   self-expires and the API needs no revocation lookup on the hot path.
 - "Stay signed in until I sign out" uses persistent session state (browser `local` persistence
   for the SDK step; a long-lived server session behind the cookie).
-- **Sign-out is per device** (US-27): clear the cookie and the server-side session; the SDK
-  signs out locally. Global "sign out everywhere" via refresh-token revocation is an optional
-  later feature, not v1.
+- **Sign-out is per device** (US-27): clear the cookie; the SDK signs out locally. Because the
+  session is stateless, global "sign out everywhere" bumps a **per-user `epoch`** (embedded in the
+  signed cookie, so outstanding sessions fail verification) and revokes Firebase refresh tokens —
+  the mechanism exists in the session design; enabling the user-facing control is an optional later
+  feature, not v1.
 
-**Trade-off:** the BFF is a stateful session holder and a proxy hop in the web request path
-(and the browser's App Check token is forwarded browser to BFF to API), and there are two
-request paths to test (web via BFF, mobile direct). Accepted for the stronger XSS/SSR posture;
-it does not affect the mobile path or the API contract. The exact browser-to-BFF mechanism
-(Firebase session cookie vs. opaque cookie plus a server-side token store) is a low-level
-design detail.
+**Trade-off:** the BFF is a proxy hop in the web request path (and the browser's App Check token is
+forwarded browser to BFF to API), and there are two request paths to test (web via BFF, mobile
+direct). Accepted for the stronger XSS/SSR posture; it does not affect the mobile path or the API
+contract. **The browser-to-BFF mechanism is a stateless, KMS-signed session cookie** — no server-side
+session store; the refresh token rides KMS-encrypted in the cookie, and the cookie signature is
+verified per request with a cached KMS public key (LLD §7.4). The cost of statelessness is that
+instant per-session revocation is bounded by a short cookie lifetime plus the per-user `epoch`, rather
+than deleting a server-side record; the upside is no session store to operate and no BFF dependency on
+Memorystore/VPC.
 
 **Alternatives considered:**
 | Alternative | Why Not |
@@ -770,12 +777,31 @@ from the public internet**, which removes it from the internet attack surface en
 stronger control than fronting a public API with a WAF. (Direct mobile/desktop access is a future
 client, so public API ingress is a future step, below.)
 
-**Per-`uid` rate limiting stays in the API (cost and fairness).** Independently of ingress, the API
-enforces per-learner token-bucket limits (API model §11 — e.g. writes 60/min, reads 300/min,
-export/erase 5/hr) so no single authenticated learner can run up Firestore/Storage cost or crowd out
-others. Because Cloud Run scales horizontally and is stateless, the counters live in a **shared store —
-Memorystore (Redis)** over the VPC connector, so a limit holds across all instances rather than being
-per-instance and evadable. This protects cost regardless of who the caller is.
+**Per-tenant rate limiting is a required control, but its implementation is a deferred platform
+capability — not built into the vocabulary API in v1.** The requirement stands: no single authenticated
+tenant should be able to run up Firestore/Storage cost or crowd out others (API model §11 gives target
+budgets — e.g. writes 60/min, reads 300/min, export/erase 5/hr). But per-tenant throttling is a
+**cross-cutting platform concern**, not vocabulary-specific — every service behind the platform will want
+the same control — so it is designed and built **once at the platform layer** (a shared limiter, e.g. a
+Redis-backed middleware or an API-gateway policy applied across services), not re-implemented per feature.
+**v1 ships without it.** Until it lands, v1 abuse/cost protection leans on the layers that are present:
+Google's edge L3/L4 DDoS, **App Check** (bot gate), **BFF per-session/IP throttling**, Firebase Auth's own
+built-in limits, and short-lived (1-hour) ID tokens. The residual gap — no per-tenant cost/fairness cap at
+the API in v1 — is accepted for the POC and closed when the platform limiter ships. When it does, its
+counters need a **shared store (Memorystore/Redis) reached over the VPC connector** so a limit holds across
+horizontally-scaled, stateless instances rather than being per-instance and evadable.
+
+**Why the VPC exists — in v1 it is *only* for the internal-API path.** The Vocabulary API's ingress is
+restricted to internal traffic, and a serverless caller (the BFF on App Hosting) can reach an
+internal-ingress Cloud Run service only by originating its egress **inside the VPC**, via a Serverless VPC
+Access connector. That BFF → API leg is the **sole** reason a VPC network + connector are provisioned in
+v1. Note the consequence of the two decisions above: with the BFF session now **stateless (KMS-signed
+cookie, §6.9)** and rate limiting **deferred**, **Memorystore is out of v1 entirely** — so in v1 *nothing*
+is VPC-resident by nature; the connector exists purely to satisfy the internal-ingress policy. Everything
+else is reachable without the VPC: Firestore, Storage, Auth, Secret Manager, Artifact Registry, and Cloud
+KMS are all Google-managed services reached over `*.googleapis.com` with IAM. **Memorystore returns as the
+one genuinely VPC-resident resource** (private IP, no public endpoint) when the platform rate-limiter ships
+— at which point the connector carries two jobs instead of one.
 
 **Future — when mobile/desktop clients ship.** The API must then accept **direct internet clients**, so
 it becomes internet-facing. At that point it gets **its own Global External ALB + Cloud Armor** (per-IP
@@ -796,19 +822,19 @@ flowchart TB
         end
         subgraph internal["Internal - not internet-facing"]
             Api["Vocabulary API - Cloud Run, internal ingress"]
-            Redis["Memorystore Redis - rate-limit counters"]
         end
         Auth["Firebase Authentication"]
         FS[("Cloud Firestore")]
         ST[("Firebase Storage bucket")]
         SM["Secret Manager"]
         AR["Artifact Registry - API image"]
+        KMS["Cloud KMS - BFF session sign plus encrypt keys"]
     end
 
     Client -- "HTTPS to web" --> Web
     Client -- "sign in" --> Auth
     Web -- "REST plus token over VPC" --> Api
-    Api -- "per-uid counters" --> Redis
+    Web -- "sign and encrypt session" --> KMS
     Api --> FS
     Api --> ST
     Api -- "secrets" --> SM
@@ -826,14 +852,19 @@ public Global External ALB + Cloud Armor front (§7.7). In v1 the API is interna
   in **Artifact Registry**, built and released by CI. Its **ingress is restricted to internal traffic** —
   reached only by the BFF over a Serverless VPC connector, **not exposed to the public internet** (§7.7).
   A public ALB + Cloud Armor front is added when the direct mobile/desktop path ships (§10).
-- **Rate-limit state:** a small **Memorystore (Redis)** instance holds the per-`uid` token-bucket
-  counters, reached from Cloud Run over the same **Serverless VPC Access connector** (§7.7).
+- **BFF session keys:** a **Cloud KMS** asymmetric **signing** key and a symmetric **encryption** key
+  back the stateless session cookie (§6.9): the signing key signs the cookie (verified by the BFF with a
+  cached public key), the encryption key wraps the refresh token carried in the cookie. No session store.
+- **Deferred — per-tenant rate limiting (§7.7):** a **platform** capability, not built in v1. When it
+  ships it adds a **Memorystore (Redis)** instance reached over the VPC connector; it is intentionally
+  absent from the v1 resource set below.
 - **Managed services:** Firestore (native mode), a Firebase Storage bucket, and Firebase
   Authentication. Their APIs (`firestore`, `firebasestorage`, `identitytoolkit`) and
   resources are added to the existing **OpenTofu** `platform` stack; `bootstrap` already
-  enables Cloud Run, Artifact Registry, Secret Manager, and initializes Firebase. The v1 rate-limit
-  resources add `redis` (Memorystore), `vpcaccess` (Serverless VPC connector), and `compute` (the VPC
-  network) APIs to the `platform` stack. The public ALB + Cloud Armor for the future mobile path is a
+  enables Cloud Run, Artifact Registry, Secret Manager, and initializes Firebase. The v1
+  resources add `vpcaccess` (Serverless VPC connector) and `compute` (the VPC network) for the
+  internal-API path, plus `cloudkms` (the two BFF session keys) — **not** `redis`, which arrives with
+  the deferred platform rate-limiter. The public ALB + Cloud Armor for the future mobile path is a
   later addition, not v1.
 - **Secrets** live in Secret Manager, granted to the runtime service accounts; values are
   added out-of-band, never in state (consistent with the current terraform setup).
@@ -889,8 +920,9 @@ flowchart TB
 | Resource | Purpose | Notes |
 |----------|---------|-------|
 | Cloud Run (Vocabulary API) | Runs the Go service | New; scales to zero. Cold-start latency on the first request is **accepted for now** (POC); revisit `min-instances=1` if it harms quick-add (NFR-3). **Ingress internal (BFF-only via VPC); not internet-facing in v1** |
-| Serverless VPC Access connector | App Hosting/BFF → internal API; API → Memorystore | New |
-| Memorystore (Redis) | Shared per-`uid` rate-limit counters (§7.7) | New; smallest tier for POC; reached over the VPC connector |
+| Serverless VPC Access connector | App Hosting/BFF → internal API (v1's only VPC use) | New |
+| Cloud KMS (2 keys) | Stateless BFF session: asymmetric **signing** key + symmetric **encryption** key (§6.9) | New; `cloudkms` API on `platform` |
+| Memorystore (Redis) | Shared per-tenant rate-limit counters | **Deferred — platform capability, not v1 (§7.7)**; arrives with the platform rate-limiter, reached over the VPC connector |
 | Global External ALB + Cloud Armor | Public edge (per-IP L7 rate limit + WAF) for the API | **Future — added when the API goes public for the mobile path (§7.7)**; not v1 |
 | Firebase App Hosting (Cloud Run) | Runs the web client; **the internet edge** | Existing backend serving `/web`; Google managed edge with **built-in L3/L4 DDoS** (§7.7) |
 | Cloud Firestore (native) | Vocabulary records | New; add API + resource in `platform` |
@@ -994,13 +1026,14 @@ concern and is tracked there.
 | API contract source | TypeSpec emitting OpenAPI; codegen to Go and clients | Concise typed source of truth; standard OpenAPI for every client; detailed design in a separate API-model doc |
 | Web framework | SvelteKit (Svelte 5, adapter-node) | Existing web app; SSR on App Hosting; also hosts the BFF |
 | Web runtime | Firebase App Hosting (Cloud Run) | Existing backend, auto-rollout from main |
-| Web session | BFF with HttpOnly server-side session; API called with a bearer ID token | Keeps tokens off browser JS (XSS-resistant), enables SSR; mobile/desktop call the API directly (§6.9) |
+| Web session | BFF with a **stateless, KMS-signed HttpOnly cookie** (no server-side store); API called with a bearer ID token | Keeps tokens off browser JS (XSS-resistant), enables SSR, no session store to operate; mobile/desktop call the API directly (§6.9) |
 | Authentication | Firebase Authentication, passwordless email link | Managed identity and tokens; emulator support; free |
 | Token handling | Firebase Admin SDK for Go (verify ID tokens) | Server-side verification incl. emulator mode |
 | App integrity | App Check — reCAPTCHA (web), App Attest / Play Integrity (mobile); verified at the API | Anti-abuse defense-in-depth; monitor-then-enforce rollout (§7.5) |
 | Web edge (v1) | Firebase App Hosting managed edge (Cloud CDN + external LB) | Built-in always-on L3/L4 DDoS for the browser-facing surface; L7 via App Check + BFF throttle (§7.7) |
 | API exposure (v1) | Cloud Run **internal ingress**, BFF-only over a Serverless VPC connector | API not internet-facing in v1; public ALB + Cloud Armor added for the future mobile path (§7.7, §10) |
-| Rate-limit state | Memorystore (Redis) via the VPC connector | Shared per-`uid` token-bucket counters across stateless Cloud Run instances (§7.7) |
+| Web session (BFF) | Stateless **KMS-signed cookie**; refresh token KMS-encrypted in-cookie; no session store (§6.9) | Cloud KMS signing + encryption keys; per-user `epoch` for global revocation |
+| Per-tenant rate limiting | **Deferred platform capability** — not built in v1 (§7.7) | v1 leans on edge DDoS + App Check + BFF throttle + short-lived tokens; Memorystore returns with the platform limiter |
 | Observability | OpenTelemetry → Cloud Monitoring (metrics) + Cloud Trace + Cloud Logging | Vendor-neutral instrumentation; RED metrics; dashboards/alerts/uptime as code in OpenTofu; no third-party processor in v1; Grafana a swappable later option (§8.5) |
 | Primary datastore | Cloud Firestore (native) | Cloud, per-account records; invariants enforced by the API |
 | Media storage | Firebase Storage (GCS bucket), references on entities | Keeps records small; non-client-addressable via signed URLs |
@@ -1047,12 +1080,18 @@ is a conscious trade, not an oversight; it is revisited only if scale or cost ec
 - [ ] **Public API ingress for the direct mobile/desktop path** — v1 keeps the Vocabulary API **internal**
       (BFF-only); when the API goes public it gains its own **Global External ALB + Cloud Armor** (per-IP
       L7 rate limit + WAF), the edge App Hosting provides for the web path in v1 (§7.7)
+- [ ] **Per-tenant rate limiting — platform capability, deferred** (§7.7). The requirement stands
+      (cost/fairness per tenant, budgets in API §11) but it is a **cross-cutting platform concern**, built
+      once at the platform layer (shared Redis-backed limiter or gateway policy), **not** in the vocabulary
+      API in v1. Brings back a **Memorystore (Redis)** instance on the VPC connector when it lands. v1 relies
+      on edge DDoS + App Check + BFF throttle + short-lived tokens meanwhile.
 - [ ] Cloud Armor **Adaptive Protection** (ML-based, Managed Protection **Plus**) — a further cost-gated
       upgrade over Cloud Armor Standard (§7.7)
 - [ ] **Verify** whether a custom Cloud Armor policy can attach to the App Hosting managed LB for L7
       per-IP/WAF rules; if not, that throttling stays in the BFF (§7.7)
-- [ ] Global "sign out everywhere" via refresh-token revocation — per-device sign-out is in v1
-      (§6.9); global revocation is an optional later feature
+- [ ] Global "sign out everywhere" — per-device sign-out is in v1 (§6.9). The stateless session design
+      already provides the mechanism (bump the per-user `epoch` + revoke Firebase refresh tokens); only the
+      user-facing control is a later feature
 - [ ] Field-level or customer-managed-key encryption — Google-managed encryption in v1
 - [ ] Splitting the CI service account into deploy-only and tofu-only — documented follow-up
 - [ ] **Account-deletion foundation** (the delete-account confirmation UX and the Firebase-user

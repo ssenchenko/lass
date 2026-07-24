@@ -20,11 +20,14 @@ directly** (except out-of-band media transfer via signed URLs); and the web clie
 browser JS** behind an HttpOnly session cookie via a Backend-for-Frontend.
 
 The dominant risks for this system are **cross-tenant data access** (one learner reaching another's
-vocabulary), **session/token theft** (chiefly via web XSS, since the token is otherwise off-JS),
-**cost/abuse denial of service** (Cloud Run scales, so abuse becomes a billing event), and
-**compromise of the highly-privileged API service account** (which can read every learner's data). The
-architecture already addresses most of these well; the gaps are concentrated in web-session hardening
-(CSRF/CSP), rate limiting, and CI/CD + service-account least-privilege.
+vocabulary), **session/token theft** (chiefly via web XSS, since the token is otherwise off-JS; the web
+session is now a **stateless KMS-signed cookie**, so forging one requires misuse of the BFF's KMS signing
+key rather than guessing a secret), **cost/abuse denial of service** (Cloud Run scales, so abuse becomes a
+billing event), and **compromise of the highly-privileged API service account** (which can read every
+learner's data). The architecture addresses most of these well. The web-session hardening gaps (CSRF/CSP)
+are now **specified in the LLD (§7.4)**; per-tenant **rate limiting is deferred to a platform capability**
+(not built in v1); and the two remaining focus areas are the **session-signing KMS key as a new trust
+anchor** (least-privilege IAM + audit) and CI/CD + service-account least-privilege.
 
 **Threat-environment assumptions:** internet-facing; adversaries are opportunistic attackers, curious
 or malicious *users* attempting horizontal access, and cost-abuse bots — **not** nation-state actors or
@@ -73,7 +76,7 @@ flowchart TB
     end
 
     subgraph webtier["Web tier - our code on App Hosting"]
-        BFF["SvelteKit BFF - server session and proxy"]
+        BFF["SvelteKit BFF - stateless KMS-signed session and proxy"]
     end
 
     subgraph apitier["Trusted - Vocabulary API on Cloud Run"]
@@ -233,10 +236,11 @@ sequenceDiagram
 | T-20 | EoP | TB-7 | CI/CD compromise → malicious deploy | 1 | 3 | Medium | M-8, M-20 | Medium |
 | T-21 | Tampering | TB-1 | CSRF: state-changing request via the session cookie | 2 | 2 | Medium | M-21 | Low |
 | T-22 | EoP | TB-1 | Web XSS → session riding (defeats HttpOnly) | 2 | 3 | High | M-22 | Medium |
-| T-23 | Spoofing | DF-2 | No global revocation: stolen session valid until expiry | 1 | 2 | Low | M-14 (accept) | Low |
+| T-23 | Spoofing | DF-2 | Stolen session valid until expiry (~30m cookie); global revocation via `epoch` | 1 | 2 | Low | M-14, M-30 (accept) | Low |
 | T-24 | Info Disclosure | TB-3 | App Check debug token / emulator bypass reaches prod | 1 | 2 | Low | M-23 | Low |
-| T-25 | Info Disclosure | OP-15 | Stolen session bulk-exfiltrates the whole vocabulary in one export call | 2 | 2 | Medium | M-6, M-24 | Medium |
-| T-26 | Tampering/DoS | OP-16 | Malicious erasure of the learner's data via a ridden session or CSRF | 2 | 3 | High | M-21, M-24, M-25 | Medium |
+| T-25 | Info Disclosure | OP-15 | Stolen session bulk-exfiltrates the whole vocabulary in one export call | 2 | 2 | Medium | M-6, M-24 (deferred) | Medium |
+| T-26 | Tampering/DoS | OP-16 | Malicious erasure of the learner's data via a ridden session or CSRF | 2 | 3 | High | M-21, M-25, M-24 (deferred) | Medium |
+| T-28 | Spoofing/EoP | TB-1 | Forged session cookie via misuse of the BFF's KMS signing key → impersonate any `uid` | 1 | 3 | Medium | M-30 | Low |
 
 ### 5.3 Detailed Threat Analysis
 
@@ -256,15 +260,18 @@ sequenceDiagram
 
 #### 5.3.2 Browser ↔ BFF: web session (TB-1, DF-2/DF-3)
 
-**Subject:** The SvelteKit BFF holding the server session; browser holds an HttpOnly cookie.
+**Subject:** The SvelteKit BFF and its **stateless, KMS-signed session cookie** (no server-side store; the
+cookie carries KMS-signed claims + a KMS-encrypted refresh token — LLD §7.4). The browser holds only an
+HttpOnly cookie it can neither read nor decrypt.
 
 | STRIDE | Threat | L | I | Risk | Mitigation | Residual |
 |--------|--------|---|---|------|------------|----------|
-| **Spoofing** | T-4: stolen session cookie/token replayed | 2 | 3 | High | M-4: HttpOnly + Secure cookie, TLS, token off browser JS (HLD §6.9); M-14: 1h token expiry bounds the window | Medium |
-| **Tampering** | T-21: CSRF — cross-site state-changing request rides the cookie | 2 | 2 | Medium | M-21: `SameSite` cookie + required custom `X-Firebase-AppCheck` header (CORS-gated) + anti-CSRF token — **design change, confirm in LLD** | Low |
+| **Spoofing** | T-4: stolen session cookie replayed | 2 | 3 | High | M-4: HttpOnly + Secure cookie, TLS, token off browser JS; the cookie is a **short-lived** (~30m) signed session and the refresh token in it is **KMS-encrypted** — theft yields a bounded session, **not** the durable refresh credential (LLD §7.4); M-14: expiry bounds the window | Medium |
+| **Spoofing/EoP** | T-28: forged session cookie — misuse of the BFF's **KMS signing key** mints a valid cookie for **any** `uid` | 1 | 3 | Medium | M-30: least-privilege KMS IAM (BFF SA may `sign`/`decrypt` only — no key export/admin), key material never leaves KMS, **Cloud Audit Logs** on all KMS ops; verification pins the expected key resource | Low |
+| **Tampering** | T-21: CSRF — cross-site state-changing request rides the cookie | 2 | 2 | Medium | M-21: `SameSite` cookie + required custom `X-Firebase-AppCheck` header (CORS-gated) + anti-CSRF token — **specified in LLD §7.4** | Low |
 | **Repudiation** | Learner disputes a change made from their browser | 1 | 1 | Low | M-9: structured logs keyed by `uid` + `request_id` (HLD §8.5) | Low |
-| **Info Disclosure** | T-22: XSS exfiltrates data or rides the session | 2 | 3 | High | M-22: SvelteKit auto-escaping + strict **CSP** — **design change, add in LLD** | Medium |
-| **DoS** | Flood the BFF | 2 | 2 | Medium | App Hosting/Cloud Run autoscale; folds into M-15 | Medium |
+| **Info Disclosure** | T-22: XSS exfiltrates data or rides the session | 2 | 3 | High | M-22: SvelteKit auto-escaping + strict **CSP** — **specified in LLD §7.4** | Medium |
+| **DoS** | Flood the BFF | 2 | 2 | Medium | App Hosting/Cloud Run autoscale; edge L3/L4 DDoS + App Check + BFF throttle (M-27) — per-tenant API rate limiting is deferred (M-15) | Medium |
 | **EoP** | T-22 continued: XSS acts with the learner's authority (defeats HttpOnly) | 2 | 3 | High | M-22 (CSP) is the primary control; token being off-JS limits theft but not session-riding | Medium |
 
 #### 5.3.3 Client ↔ Vocabulary API edge (TB-3, DF-3/DF-4)
@@ -277,7 +284,7 @@ sequenceDiagram
 | **Tampering** | T-5: alter payload in transit | 1 | 2 | Low | M-5: TLS on all hops | Low |
 | **Repudiation** | Caller denies an API action | 1 | 1 | Low | M-9: `request_id` + `uid` structured logging; `traceparent` propagation (HLD §8.5, API §12) | Low |
 | **Info Disclosure** | T-13: verbose errors/stack traces leak internals | 1 | 2 | Low | M-13: stable error `code` + non-sensitive `message`; no vocab content logged (API §5, §12) | Low |
-| **DoS** | T-14/T-27: request flood or volumetric DDoS → cost + latency | 2 | 2 | Medium | **M-29: the API is internal in v1** (not internet-facing); **M-27: App Hosting edge** absorbs L3/L4 DDoS on the browser surface + BFF/App-Check L7 throttle (HLD §7.7); M-15 per-`uid` bucket for cost | Low |
+| **DoS** | T-14/T-27: request flood or volumetric DDoS → cost + latency | 2 | 2 | Medium | **M-29: the API is internal in v1** (not internet-facing); **M-27: App Hosting edge** absorbs L3/L4 DDoS on the browser surface + BFF/App-Check L7 throttle (HLD §7.7). The per-tenant cost throttle (M-15) is **deferred** to the platform limiter — residual cost exposure accepted (§8) | Low |
 | **EoP** | T-6/T-18: reference another learner's resource id | 2 | 3 | High | M-6: per-`uid` scoping; non-owned id → `RESOURCE_NOT_FOUND` (API §4.2) | Low |
 
 #### 5.3.4 Vocabulary API ↔ Firestore (TB-4, DF-5)
@@ -340,10 +347,10 @@ caller `uid`, but they concentrate impact: one reads *everything*, one destroys 
 | STRIDE | Threat | L | I | Risk | Mitigation | Residual |
 |--------|--------|---|---|------|------------|----------|
 | **Spoofing** | Call export/erase as another learner | 1 | 3 | Medium | M-1, M-6: `uid` from token; both ops scoped to the caller's subtree | Low |
-| **Tampering** | T-26: erasure triggered by a ridden session or CSRF wipes the learner's data | 2 | 3 | High | M-21 (CSRF), M-25 (client confirmation gate), M-24 (low erase rate limit); erasure is self-scoped only | Medium |
+| **Tampering** | T-26: erasure triggered by a ridden session or CSRF wipes the learner's data | 2 | 3 | High | M-21 (CSRF), M-25 (client confirmation gate); erasure is self-scoped only. M-24 (erase rate limit) **deferred with M-15** — not a v1 control | Medium |
 | **Repudiation** | Learner disputes an erasure/export | 1 | 2 | Low | M-9: erase/export logged with `uid` + `request_id` (no content) | Low |
-| **Info Disclosure** | T-25: a stolen session exfiltrates the entire collection in one export | 2 | 2 | Medium | M-6 (scoped), M-24 (export rate-limited 5/hr, API §11); reduces bulk-scrape, not single-user theft | Medium |
-| **DoS** | Repeated export/erase to exhaust resources or cost | 1 | 2 | Low | M-15/M-24: export & erase capped at 5/hr per `uid` (API §11) | Low |
+| **Info Disclosure** | T-25: a stolen session exfiltrates the entire collection in one export | 2 | 2 | Medium | M-6 (scoped) — export is self-scoped, so this is single-user theft, not cross-tenant scrape. M-24 (export rate limit 5/hr) **deferred with M-15** | Medium |
+| **DoS** | Repeated export/erase to exhaust resources or cost | 1 | 2 | Low | M-24/M-15 (export/erase 5/hr cap) **deferred** to the platform limiter; meanwhile self-scoped ops + client confirmation (M-25) bound abuse; low likelihood | Low |
 | **EoP** | Use these ops to reach another tenant | 1 | 3 | Medium | M-6: subtree-scoped; no cross-learner path exists | Low |
 
 **GDPR-specific (not attacker) concern — erasure completeness:** erased data survives in backups until
@@ -357,15 +364,16 @@ bounded and stated; the restore runbook must re-apply pending erasures after any
 ### 6.1 Authentication Flow Analysis
 
 **Mechanism:** Firebase passwordless **email-link** → Firebase **ID token** (JWT, 1 h) verified per request
-with the Firebase Admin SDK; **App Check** token required alongside. Web uses a **BFF**: browser holds an
-HttpOnly session cookie, the SvelteKit server holds the session and forwards a **real** bearer ID token.
+with the Firebase Admin SDK; **App Check** token required alongside. Web uses a **BFF** with a **stateless,
+KMS-signed session cookie** (no server-side store): the browser holds an HttpOnly cookie, the SvelteKit
+server verifies its signature and forwards a **real** bearer ID token (LLD §7.4).
 
 | Aspect | Current Design | Threats | Mitigation |
 |--------|----------------|---------|------------|
-| Credential storage | No passwords. Firebase owns the account store and refresh credential; the web refresh credential is held server-side by the BFF, kept off browser JS (HLD §6.9) | T-4 | M-4, M-14 |
+| Credential storage | No passwords. Firebase owns the account store. The web refresh credential is **KMS-encrypted inside the cookie** (no server-side store), decryptable only by the BFF service account via KMS — never usable in browser JS (LLD §7.4) | T-4, T-28 | M-4, M-14, M-30 |
 | Credential transmission | HTTPS throughout; ID token in `Authorization` header API-side, never in URLs; token not exposed to browser JS | T-4, T-5 | M-4, M-5 |
-| Token/session lifecycle | ID token fixed 1 h, auto-refreshed; long-lived server session behind the cookie; per-device persistence (HLD §6.9) | T-4, T-23 | M-14 |
-| Token revocation | No hot-path revocation; 1 h expiry bounds a leaked token. Per-device sign-out clears cookie + server session. **Global "sign out everywhere" (refresh-token revocation) deferred** | T-23 | M-14 (accept, §8) |
+| Token/session lifecycle | ID token fixed 1 h, auto-refreshed; session cookie short-lived (~30m, `SESSION_TTL`) and re-issued on refresh; stateless — no server session record (LLD §7.4) | T-4, T-23 | M-14 |
+| Token revocation | No hot-path revocation; 1 h ID-token + ~30m cookie expiry bound a leaked token. Per-device sign-out clears the cookie. **Global "sign out everywhere" is mechanically available** (bump per-user `epoch` in the signed cookie + revoke Firebase refresh tokens); enabling the user-facing control is deferred (HLD §6.9/§10) | T-23 | M-14, M-30 (accept, §8) |
 | Auth failure mode | **Fail closed** — missing/invalid ID token or App Check → `UNAUTHENTICATED`, rejected before any data access (HLD §7.1, API §4) | — | M-1, M-3 |
 | App integrity | App Check (reCAPTCHA web / Play Integrity / App Attest) verified with the Admin SDK; monitor-then-enforce rollout | T-3, T-24 | M-3, M-23 |
 
@@ -400,7 +408,7 @@ admitted — correct posture, at the cost of a hard dependency on Google identit
 | M-1 | Firebase Admin SDK `verifyIdToken` (sig/iss/aud/exp), `uid` only from token | TB-3, TB-9 | T-1, tenant spoof | Exists (HLD §7.1) |
 | M-2 | Single-use expiring sign-in links, TLS, cross-device email re-confirm | DF-1 | T-2 | Exists (NFR-11); email security external |
 | M-3 | App Check verified with Admin SDK; both tokens required; monitor-then-enforce | TB-3 | T-3, T-14 | Exists (HLD §7.5); enforce cutover pending |
-| M-4 | HttpOnly + Secure session cookie; token off browser JS | TB-1 | T-4 | Exists (HLD §6.9) |
+| M-4 | HttpOnly + Secure session cookie; token off browser JS; refresh token **KMS-encrypted in-cookie** (theft yields a short session, not the durable refresh credential) | TB-1 | T-4 | Specified (HLD §6.9, LLD §7.4) |
 | M-5 | TLS on all client↔BFF↔API hops | TB-1, TB-3 | T-5 | Exists (HLD §7.3) |
 | M-6 | Per-`uid` scoping; non-owned id → `RESOURCE_NOT_FOUND` | TB-3, TB-9 | T-6, T-10, T-18 | Exists (API §4.2) |
 | M-7 | Signed URL binds path + content-type + max-size + TTL; owner check at mint | TB-5, TB-6 | T-7, T-17 | Exists (HLD §6.8, API OP-13) |
@@ -410,39 +418,41 @@ admitted — correct posture, at the cost of a hard dependency on Google identit
 | M-11 | Short signed-read-URL TTL; no logging/caching of URLs | TB-6 | T-11 | Specified (HLD §6.8, §8.6) |
 | M-12 | Verify rules deployed + bucket private via IaC; no public access | TB-4, TB-6 | T-12 | Specified (HLD §8.6) |
 | M-13 | Stable error `code` + non-sensitive `message`; no vocab content in logs | TB-3 | T-13 | Exists (API §5/§12, HLD §8.5) |
-| M-14 | 1 h ID-token expiry bounds a leaked session | DF-2 | T-4, T-23 | Exists (HLD §6.9) |
-| M-15 | Per-`uid` token-bucket rate limits (API tier), counters in Memorystore | TB-3, DF-5 | T-14, T-15 | Specified — v1 baseline (API §11), shared store (HLD §7.7) |
+| M-14 | 1 h ID-token expiry + ~30m signed-cookie expiry bound a leaked session; per-user `epoch` enables global revocation | DF-2 | T-4, T-23 | Specified (HLD §6.9, LLD §7.4) |
+| M-15 | Per-tenant token-bucket rate limits (budgets in API §11) | TB-3, DF-5 | T-14, T-15 | **Deferred — platform capability, not in v1 (HLD §7.7)**; v1 leans on M-3/M-27/M-29 |
 | M-16 | Firebase Auth quotas + reCAPTCHA on sign-in | DF-1 | T-16 | Exists (Firebase default) |
 | M-17 | Media allow-list + size caps; pagination + embedded-array caps | TB-6, TB-3 | T-17 | Exists (API OP-13, §7.5) |
 | M-18 | Least-privilege runtime service account (Firestore + Storage only) | TB-4 | T-19 | Specified (HLD §8.6) |
 | M-19 | Input validation; no arbitrary outbound fetch in v1; container hardening (non-root, read-only FS) | API, deploy | T-19 | Specified — validation (API §6), hardening (HLD §8.6) |
 | M-20 | WIF (no static keys) + branch protection + least-privilege deploy SA (SA-split) | TB-7 | T-20 | Specified (HLD §8.6); SA-split planned (§10) |
-| M-21 | `SameSite` cookie + required custom App Check header + anti-CSRF token | TB-1 | T-21 | **Design change (LLD session mechanism)** |
-| M-22 | SvelteKit auto-escaping + strict Content-Security-Policy | TB-1 | T-22 | **Design change (add CSP)** |
+| M-21 | `SameSite` cookie + required custom App Check header + anti-CSRF token | TB-1 | T-21 | **Specified (LLD §7.4)** |
+| M-22 | SvelteKit auto-escaping + strict Content-Security-Policy | TB-1 | T-22 | **Specified (LLD §7.4)** |
 | M-23 | App Check debug provider only in dev; emulator hosts unset in prod | TB-3 | T-24 | Exists (HLD §7.5/§8.2); confirm prod config |
-| M-24 | Export & erase rate-limited to 5/hour per `uid` | OP-15, OP-16 | T-25, T-26 | Exists (API §11) |
+| M-24 | Export & erase per-tenant rate limit (5/hour, budget in API §11) | OP-15, OP-16 | T-25, T-26 | **Deferred with M-15 (platform rate limiter)**; v1 relies on M-6 (scoping), M-25 (confirmation), M-21 (CSRF) |
 | M-25 | Erasure gated behind an explicit client confirmation | OP-16 | T-26 | Partly exists (API OP-16 note); client responsibility |
 | M-26 | Restore runbook re-applies pending erasures after a backup restore | Backups | T-26, GDPR erasure | Exists (HLD §8.4) |
 | M-27 | Web edge protection: App Hosting's Google-managed edge gives built-in L3/L4 DDoS; L7 via App Check + BFF throttle (custom Cloud Armor on the App Hosting LB if supported — verify). Future: ALB + Cloud Armor on the API when it goes public (mobile) | TB-1 | T-14, T-27 | Specified (HLD §7.7); App-Hosting Cloud Armor is a verify item |
-| M-28 | Memorystore (Redis) shared token-bucket counters across Cloud Run instances | API | T-14, T-15 | Specified (HLD §7.7) |
+| M-28 | Memorystore (Redis) shared token-bucket counters across Cloud Run instances | API | T-14, T-15 | **Deferred with M-15** — returns with the platform rate limiter (HLD §7.7); out of v1 |
 | M-29 | Vocabulary API ingress restricted to internal (BFF-only over VPC) — not internet-facing in v1 | TB-3 | T-14, T-27, T-19 | Specified (HLD §7.7, §8.1) |
+| M-30 | **KMS session-key least privilege:** BFF SA may `sign`/`decrypt` only (no key export/admin); signing/encryption key material never leaves KMS; Cloud Audit Logs on KMS ops; verifier pins the expected key resource | TB-1, BFF→KMS | T-28 | Specified (LLD §7.4, §9 OQ2) |
 
 ### 7.2 Design Changes Required
 
 | ID | Required Change | Affected Section | Priority |
 |----|-----------------|------------------|----------|
-**Remaining (LLD):**
+**Remaining (implementation, not design):**
 
 | ID | Required Change | Affected Section | Priority |
 |----|-----------------|------------------|----------|
-| M-21 | Specify CSRF protection for the BFF session (SameSite + custom-header + token) | HLD §6.9 → LLD | **Must** |
-| M-22 | Add a strict Content-Security-Policy to the web client | HLD §3.1 → LLD | **Must** |
+| M-30 | Provision the two KMS session keys + bind the BFF SA to `sign`/`decrypt` only (no admin/export); enable Cloud Audit Logs on KMS | LLD §7.4 → terraform `platform` | **Must** |
+| M-15 | Build the deferred **platform** rate limiter (per-tenant token bucket + Memorystore); re-enables M-24/M-28 | HLD §7.7 → platform | **Later** |
 
 **Now specified in the design (were design-change items; resolved at the architecture level):**
 
 | ID | Change | Where Specified |
 |----|--------|-----------------|
-| M-15 | Rate limiting pulled into v1 with concrete baseline | API §11 |
+| M-21 | CSRF protection for the BFF session (SameSite + custom App Check header + anti-CSRF token) | LLD §7.4 |
+| M-22 | Strict Content-Security-Policy on the web client | LLD §7.4 |
 | M-12 | Firestore rules deployed + verified in CI; Storage bucket private + CORS | HLD §8.6 |
 | M-18 | API runtime SA scoped to least privilege | HLD §8.6 |
 | M-8 | Dependency + container scanning; pinned action SHAs | HLD §8.6 |
@@ -457,8 +467,9 @@ admitted — correct posture, at the cost of a hard dependency on Google identit
 | Threat | Threat | Residual | Accepting Role | Rationale | Revisit Conditions |
 |--------|--------|----------|----------------|-----------|--------------------|
 | T-2 | Email-link interception → account takeover | Medium | Product owner (maintainer) | Email channel security is outside the system boundary; Firebase single-use/expiring links + cross-device re-confirm are the available controls | Revisit if the account holds regulated data, or if targeted phishing is observed |
-| T-23 | No global token revocation — stolen session valid until expiry | Low | Product owner (maintainer) | 1 h expiry bounds exposure; global revocation is a deferred feature (HLD §10) | Revisit before handling sensitive data, or when a multi-device "sign out everywhere" need is real |
-| T-3 | App Check is score-based; a determined attacker can still obtain tokens | Medium | Product owner (maintainer) | HLD explicitly treats App Check as defense-in-depth, not authz; per-`uid` authorization is the real control | Revisit if scraping/billing abuse is observed post-enforce; pair with M-15 |
+| T-23 | Stolen session valid until expiry | Low | Product owner (maintainer) | ~30m signed-cookie + 1 h ID-token expiry bound exposure; **global revocation is mechanically available** (per-user `epoch`) — only the user-facing "sign out everywhere" control is deferred (HLD §10) | Revisit before handling sensitive data, or when a multi-device "sign out everywhere" need is real |
+| T-14/T-15 | Per-tenant rate limiting deferred — cost/abuse throttle absent in v1 | Medium | Product owner (maintainer) | Rate limiting is a **platform capability, not built in v1** (HLD §7.7). v1 leans on edge L3/L4 DDoS + App Check (M-3) + BFF throttle (M-27) + internal-only API (M-29) + Firebase Auth quotas; the residual is a **billing/cost** exposure under authenticated abuse, not a data-safety one | Build the platform limiter (M-15) before opening the API publicly (mobile path) or on the first sign of billing abuse |
+| T-3 | App Check is score-based; a determined attacker can still obtain tokens | Medium | Product owner (maintainer) | HLD explicitly treats App Check as defense-in-depth, not authz; per-`uid` authorization is the real control | Revisit if scraping/billing abuse is observed post-enforce; pair with the deferred M-15 |
 
 ---
 
@@ -479,8 +490,10 @@ Not applicable — this is a net-new system, not a change to an existing one.
   to the highest-impact threat (T-10/T-18).
 - **Non-enumerable resources.** Non-owned ids return `RESOURCE_NOT_FOUND`, not `PERMISSION_DENIED`,
   closing id/user enumeration (API §4.2).
-- **Tokens off the browser.** The BFF keeps the refresh credential and bearer token out of browser JS,
-  shrinking the XSS-exfiltration surface (HLD §6.9).
+- **Tokens off the browser + stateless sessions.** The BFF keeps the bearer token out of browser JS and
+  carries the refresh credential **KMS-encrypted** in an HttpOnly cookie — theft yields at most a
+  short-lived session, never the durable refresh token, and there is no server-side session store to breach
+  (HLD §6.9, LLD §7.4).
 - **No confused deputy.** Forwarding a real ID token (not an asserted identity) avoids a classic EoP.
 - **No standing keys.** ADC on Cloud Run (no SA key files) and WIF for CI (no static credentials) remove
   the most commonly leaked secrets.
@@ -489,25 +502,27 @@ Not applicable — this is a net-new system, not a change to an existing one.
   media path (TB-6), which would otherwise be an unguarded bypass of the API edge.
 - **Small internet surface + layered DoS defense.** In v1 only App Hosting is internet-facing (with
   Google's built-in edge L3/L4 DDoS); the **API is internal** (BFF-only), off the public attack surface
-  entirely. Add App Check (bot gate), BFF L7 throttle, and a per-`uid` bucket in the API for cost, and
-  abuse is contained on both the availability and cost axes without exposing the API (HLD §7.7).
+  entirely. App Check (bot gate) + BFF L7 throttle + Firebase Auth quotas contain availability abuse; the
+  **per-tenant cost throttle is deferred to a platform limiter** (M-15), leaving a bounded billing exposure
+  accepted for v1 (§8), closed before the API goes public (HLD §7.7).
 
 ### 10.2 Design Gaps
 
 | Gap | Related Threats | Recommendation | Priority |
 |-----|-----------------|----------------|----------|
-**Remaining (LLD):**
+**Remaining (implementation / accepted):**
 
 | Gap | Related Threats | Recommendation | Priority |
 |-----|-----------------|----------------|----------|
-| Web-session CSRF not specified | T-21, T-26 | Specify M-21 (SameSite + custom header + token) as part of the LLD session mechanism | **Must** |
-| No Content-Security-Policy stated | T-22 | Add M-22; CSP is the primary defense against XSS session-riding given HttpOnly tokens | **Must** |
+| KMS session keys not yet provisioned | T-28 | Create the two keys + least-privilege IAM (`sign`/`decrypt` only) + KMS audit logs in the `platform` stack (M-30) | **Must** |
+| Per-tenant rate limiting deferred | T-14, T-15, T-25, T-26 | Accepted for v1 (§8); build the **platform** limiter (M-15) before the API goes public or on first billing abuse | **Accepted / Later** |
 
 **Resolved since the initial review (now specified in the design):**
 
 | Gap | Related Threats | Resolution |
 |-----|-----------------|------------|
-| Rate limiting/quotas deferred | T-14, T-15, T-25 | Concrete v1 baseline in API §11 (M-15) |
+| Web-session CSRF not specified | T-21, T-26 | M-21 specified in LLD §7.4 (SameSite + custom App Check header + anti-CSRF token) |
+| No Content-Security-Policy stated | T-22 | M-22 specified in LLD §7.4 (strict CSP, per-response nonces) |
 | Rules-deployed / bucket-private not verified | T-12 | HLD §8.6: rules deployed + CI-asserted, private bucket + CORS (M-12) |
 | Runtime SA privilege not scoped | T-19 | HLD §8.6: least-privilege API SA (M-18) |
 | No dependency/image scanning | T-8, T-20 | HLD §8.6: dependency + container scanning, pinned actions, SA-split (M-8, M-20) |
@@ -524,9 +539,9 @@ Not applicable — this is a net-new system, not a change to an existing one.
 |---|---|---|---|
 | **Likelihood: High (3)** | — | — | — |
 | **Likelihood: Medium (2)** | — | T-3, T-11, T-14, T-15, T-21, T-25, T-27 | T-4, T-6, T-10, T-12, T-18, T-22, T-26 |
-| **Likelihood: Low (1)** | T-9, T-17 | T-5, T-7, T-13, T-16, T-23, T-24 | T-1, T-2, T-8, T-19, T-20 |
+| **Likelihood: Low (1)** | T-9, T-17 | T-5, T-7, T-13, T-16, T-23, T-24 | T-1, T-2, T-8, T-19, T-20, T-28 |
 
-*Cells list initial risk (before mitigation). 27 threats total.*
+*Cells list initial risk (before mitigation). 28 threats total.*
 
 ### 11.2 Risk Distribution
 
@@ -534,14 +549,17 @@ Not applicable — this is a net-new system, not a change to an existing one.
 |--------|-------|-----------|----------|------------------------|
 | Critical | 0 | 0 | 0 | 0 |
 | High | 7 | 7 | 0 | 0 |
-| Medium | 12 | 10 | 2 (T-2, T-3) | 0 |
+| Medium | 13 | 9 | 4 (T-2, T-3, T-14, T-15) | 0 |
 | Low | 8 | 7 | 1 (T-23) | 0 |
 
 High = T-4, T-6, T-10, T-12, T-18, T-22, T-26. After mitigation, **no residual High or Critical** remains:
 the horizontal-access threats (T-6/T-10/T-18) reduce to Low via structural isolation; the misconfig
 threat (T-12) to Medium; the High web threats (T-4/T-22) and the malicious-erasure threat (T-26) to
-Medium pending the CSRF/CSP design changes (M-21, M-22). Three threats are formally accepted (§8): T-2
-and T-3 (Medium), T-23 (Low).
+Medium, now that CSRF/CSP are **specified in LLD §7.4** (M-21, M-22). The new session-forgery threat
+**T-28** (misuse of the BFF's KMS signing key) is Medium initial, reduced to **Low** by least-privilege
+KMS IAM + audit logging (M-30). **Five threats are formally accepted (§8):** T-2 and T-3 (Medium); with
+per-tenant rate limiting deferred to a platform capability, **T-14/T-15** (Medium — a bounded billing/cost
+exposure, not a data-safety one); and T-23 (Low).
 
 ---
 
@@ -574,8 +592,11 @@ and T-3 (Medium), T-23 (Low).
    analyzed as T-25/T-26 below.
 2. **Data residency** — *resolved (deferred by decision).* Stays single-region `us-central1` for now; an
    **EU location is a planned future step** for EU learners (NFR-13, HLD §7.6). No blocker for v1.
-3. **Rate-limit thresholds (M-15)** — *resolved.* Concrete v1 baseline set in API §11 (e.g. writes 60/min,
-   reads 300/min, export/erase 5/hr, unauth 20/min per IP). M-15 is no longer a deferred design change.
+3. **Per-tenant rate limiting (M-15)** — *deferred to a platform capability, accepted for v1 (§8).* It is a
+   cross-cutting concern, built once at the platform layer, not in the vocabulary API (HLD §7.7). The
+   budgets remain documented in API §11 (writes 60/min, reads 300/min, export/erase 5/hr, unauth 20/min per
+   IP) as targets for when the limiter is built. v1 relies on M-3/M-27/M-29 meanwhile; residual T-14/T-15
+   accepted. Revisit before the API goes public (mobile path) or on first billing abuse.
 4. **App Check enforce trigger** — *resolved.* Flip to enforce when the valid-App-Check fraction of
    **authenticated** traffic is **≥ 99% for 7 consecutive days** after a **≥ 2-week** monitor bake, with
    fast rollback; maintainer signs off (HLD §7.5).
